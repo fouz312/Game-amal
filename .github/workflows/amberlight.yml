@@ -146,7 +146,10 @@ jobs:
           import android.graphics.Bitmap;
           import android.graphics.Canvas;
           import android.graphics.drawable.Drawable;
+          import android.database.Cursor;
           import android.net.Uri;
+          import android.provider.DocumentsContract;
+          import android.provider.OpenableColumns;
           import android.util.Base64;
           import com.getcapacitor.JSArray;
           import com.getcapacitor.JSObject;
@@ -169,6 +172,7 @@ jobs:
           @CapacitorPlugin(name = "AmberNative")
           public class AmberNative extends Plugin {
             static AmberNative self;
+            static boolean toTwoyi;
 
             @Override
             public void load() { self = this; }
@@ -268,7 +272,42 @@ jobs:
             }
 
             @PluginMethod
+            public void twoyiStatus(PluginCall call) {
+              JSObject r = new JSObject();
+              r.put("installed", installed("io.twoyi"));
+              r.put("connected", getContext().getSharedPreferences("amber", 0).getString("twoyiTree", null) != null);
+              call.resolve(r);
+            }
+
+            @PluginMethod
+            public void openTwoyi(PluginCall call) {
+              Intent i = pm().getLaunchIntentForPackage("io.twoyi");
+              if (i == null) { call.reject("Twoyi is not installed."); return; }
+              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+              getContext().startActivity(i);
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void connectTwoyi(PluginCall call) {
+              Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                  | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+              getActivity().startActivityForResult(i, 7422);
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void sendBundledToTwoyi(PluginCall call) {
+              try {
+                String name = new File(call.getString("file", "")).getName();
+                sendToTwoyi(new FileInputStream(new File(new File(getContext().getFilesDir(), "bundled"), name)), name);
+                call.resolve();
+              } catch (Exception e) { call.reject(e.toString()); }
+            }
+
+            @PluginMethod
             public void pickApk(PluginCall call) {
+              toTwoyi = "twoyi".equals(call.getString("target", "tablet"));
               Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
               getActivity().startActivityForResult(i, 7421);
               call.resolve();
@@ -313,10 +352,49 @@ jobs:
             static void picked(Intent data) {
               if (self == null || data == null || data.getData() == null) return;
               final Uri uri = data.getData();
+              final boolean twoyi = toTwoyi;
+              toTwoyi = false;
               new Thread(() -> {
-                try { self.install(self.getContext().getContentResolver().openInputStream(uri)); }
-                catch (Exception e) { self.report(-1, e.toString()); }
+                try {
+                  InputStream in = self.getContext().getContentResolver().openInputStream(uri);
+                  if (twoyi) self.sendToTwoyi(in, self.nameOf(uri));
+                  else self.install(in);
+                } catch (Exception e) { self.report(-1, e.toString()); }
               }).start();
+            }
+
+            /** Called by MainActivity when the person chose Twoyi's storage folder. */
+            static void treePicked(Intent data) {
+              if (self == null || data == null || data.getData() == null) return;
+              Uri tree = data.getData();
+              try {
+                self.getContext().getContentResolver().takePersistableUriPermission(tree,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+              } catch (Exception ignored) { }
+              self.getContext().getSharedPreferences("amber", 0).edit().putString("twoyiTree", tree.toString()).apply();
+              self.notifyListeners("twoyiConnected", new JSObject());
+            }
+
+            String nameOf(Uri uri) {
+              String name = "app.apk";
+              try (Cursor c = getContext().getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+              } catch (Exception ignored) { }
+              return name.toLowerCase().endsWith(".apk") ? name : name + ".apk";
+            }
+
+            /** Copies an APK into Twoyi's own storage, so it can be installed from inside Twoyi. */
+            void sendToTwoyi(InputStream source, String name) {
+              try {
+                String tree = getContext().getSharedPreferences("amber", 0).getString("twoyiTree", null);
+                if (tree == null) { report(-2, "Connect Twoyi storage first."); return; }
+                Uri treeUri = Uri.parse(tree);
+                Uri parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri));
+                Uri doc = DocumentsContract.createDocument(getContext().getContentResolver(), parent, "application/vnd.android.package-archive", name);
+                if (doc == null) { report(-2, "Twoyi would not accept the file."); return; }
+                try (InputStream in = source; OutputStream out = getContext().getContentResolver().openOutputStream(doc)) { copy(in, out); }
+                report(100, name);
+              } catch (Exception e) { report(-2, "Could not send to Twoyi: " + e.getMessage()); }
             }
 
             void install(InputStream source) {
@@ -420,6 +498,10 @@ jobs:
             // The "Upload an APK" file picker comes back here.
             @Override
             protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+              if (requestCode == 7422) {
+                if (resultCode == RESULT_OK) AmberNative.treePicked(data);
+                return;
+              }
               if (requestCode == 7421) {
                 if (resultCode == RESULT_OK) AmberNative.picked(data);
                 return;
@@ -443,8 +525,12 @@ jobs:
               const n = N();
               if (!n || listening) return;
               listening = true;
+              n.addListener('twoyiConnected', () => OS.toast('Twoyi storage connected. Now tap Add an APK to Twoyi.'));
               n.addListener('installResult', r => {
-                OS.toast(r.status === 0 ? 'Installed' : (r.message ? 'Not installed: ' + r.message : 'Install stopped'));
+                if (r.status === 100) {
+                  OS.toast('Sent to Twoyi. In Twoyi, open Files, tap ' + r.message + ' and choose Install.');
+                  n.openTwoyi().catch(() => {});
+                } else OS.toast(r.status === 0 ? 'Installed' : (r.message ? 'Not done: ' + r.message : 'Install stopped'));
                 if (typeof done === 'function') done();
               });
             }
@@ -457,7 +543,7 @@ jobs:
               if (!n) { box.innerHTML = noNative; return; }
               try {
                 const r = await n.listBundled();
-                box.innerHTML = r.apps.length ? r.apps.map(a => `<div class="bcard"><span class="ico" style="--g:#1f2937">${img(a.icon)}</span><b>${esc(a.label)}</b><small>${a.installed ? 'Installed' : 'Ready to install'}</small><div class="btns">${a.installed ? `<button class="btn pri" data-an="launch" data-p="${esc(a.pkg)}">Open</button>` : `<button class="btn pri" data-an="install" data-f="${esc(a.file)}">Install</button>`}</div></div>`).join('') : '<p class="muted">No apps were included in this build.</p>';
+                box.innerHTML = r.apps.length ? r.apps.map(a => `<div class="bcard"><span class="ico" style="--g:#1f2937">${img(a.icon)}</span><b>${esc(a.label)}</b><small>${a.installed ? 'Installed on the tablet' : 'Ready'}</small><div class="btns"><button class="btn pri" data-an="totwoyi" data-f="${esc(a.file)}">Add to Twoyi</button>${a.installed ? `<button class="btn" data-an="launch" data-p="${esc(a.pkg)}">Open</button>` : `<button class="btn" data-an="install" data-f="${esc(a.file)}">Install on tablet</button>`}</div></div>`).join('') : '<p class="muted">No apps were included in this build.</p>';
               } catch (e) { box.innerHTML = '<p class="muted">' + esc(String(e && e.message || e)) + '</p>'; }
             }
             async function act(d, el) {
@@ -465,7 +551,16 @@ jobs:
               if (!n) return OS.toast('Only works in the AmberLight app.');
               listen(() => fill(el));
               try {
-                if (d.an === 'pick') await n.pickApk();
+                if (d.an === 'pick') await n.pickApk({ target: 'tablet' });
+                else if (d.an === 'pick2' || d.an === 'totwoyi') {
+                  const st = await n.twoyiStatus();
+                  if (!st.installed) OS.toast('Twoyi is not installed on this tablet.');
+                  else if (!st.connected) { OS.toast('First connect Twoyi storage: choose Twoyi in the list, then tap Use this folder.'); await n.connectTwoyi(); }
+                  else if (d.an === 'pick2') await n.pickApk({ target: 'twoyi' });
+                  else { OS.toast('Sending to Twoyi...'); await n.sendBundledToTwoyi({ file: d.f }); }
+                }
+                else if (d.an === 'connect') await n.connectTwoyi();
+                else if (d.an === 'twoyi') await n.openTwoyi();
                 else if (d.an === 'open') OS.open('androidapps');
                 else if (d.an === 'launch') await n.launchApp({ pkg: d.p });
                 else if (d.an === 'install') { OS.toast('Preparing the install...'); await n.installBundled({ file: d.f }); }
@@ -484,7 +579,7 @@ jobs:
                   let r = { apps: [] };
                   try { r = await n.listApps(); } catch (e) { el.innerHTML = '<p class="muted" style="padding:16px">' + esc(String(e && e.message || e)) + '</p>'; return; }
                   const list = r.apps.filter(a => a.label.toLowerCase().includes(q.toLowerCase()));
-                  el.innerHTML = `<div style="padding:12px"><div class="row" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"><button class="btn pri" data-x="pick">Install an APK</button><button class="btn" data-x="browser">Default browser</button><button class="btn" data-x="refresh">Refresh</button></div>
+                  el.innerHTML = `<div style="padding:12px"><div class="row" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"><button class="btn pri" data-x="pick2">Add an APK to Twoyi</button><button class="btn" data-x="twoyi">Open Twoyi</button><button class="btn" data-x="connect">Connect Twoyi storage</button><button class="btn" data-x="pick">Install on tablet</button><button class="btn" data-x="browser">Default browser</button><button class="btn" data-x="refresh">Refresh</button></div>
                     <input class="field" type="search" placeholder="Search apps" value="${esc(q)}">
                     <div class="bgrid" style="margin-top:10px">${list.map(a => `<div class="bcard"><span class="ico" style="--g:#1f2937">${img(a.icon)}</span><b>${esc(a.label)}</b><div class="btns"><button class="btn pri" data-x="launch" data-p="${esc(a.pkg)}">Open</button><button class="btn" data-x="remove" data-p="${esc(a.pkg)}">Remove</button></div></div>`).join('')}</div></div>`;
                   const inp = el.querySelector('input');
@@ -494,7 +589,15 @@ jobs:
                 el.onclick = async e => {
                   const b = e.target.closest('button'); if (!b) return; const d = b.dataset;
                   try {
-                    if (d.x === 'pick') await n.pickApk();
+                    if (d.x === 'pick') await n.pickApk({ target: 'tablet' });
+                    else if (d.x === 'pick2') {
+                      const st = await n.twoyiStatus();
+                      if (!st.installed) OS.toast('Twoyi is not installed on this tablet.');
+                      else if (!st.connected) { OS.toast('First connect Twoyi storage: choose Twoyi in the list, then tap Use this folder.'); await n.connectTwoyi(); }
+                      else await n.pickApk({ target: 'twoyi' });
+                    }
+                    else if (d.x === 'connect') await n.connectTwoyi();
+                    else if (d.x === 'twoyi') await n.openTwoyi();
                     else if (d.x === 'browser') await n.openDefaultBrowserSettings();
                     else if (d.x === 'refresh') draw();
                     else if (d.x === 'launch') await n.launchApp({ pkg: d.p });
@@ -538,7 +641,7 @@ jobs:
               s = s.replace(a, b)
           rep("[['discover', 'Discover'], ['apps', 'BrowOS Apps'], ['library', 'Library']]", "[['discover', 'Discover'], ['apps', 'BrowOS Apps'], ['android', 'Android apps'], ['library', 'Library']]")
           rep("      function main() {\n        if (page === 'discover') {", """      function main() {
-                  if (page === 'android') return '<h2>Android apps</h2><div class="bgrid"><div class="bcard"><span class="ico" style="--g:#16a34a">📦</span><b>Upload an APK</b><small>Choose an APK file on your tablet and install it</small><div class="btns"><button class="btn pri" data-an="pick">Choose APK</button></div></div><div class="bcard"><span class="ico" style="--g:#2563eb">🤖</span><b>My Android apps</b><small>Open or remove real apps</small><div class="btns"><button class="btn pri" data-an="open">Open</button></div></div></div><h2>Included apps</h2><div class="bgrid" data-anb>Loading...</div>';
+                  if (page === 'android') return '<h2>Android apps</h2><div class="bgrid"><div class="bcard"><span class="ico" style="--g:#16a34a">📦</span><b>Add an APK to Twoyi</b><small>The app stays inside Twoyi, not on your tablet</small><div class="btns"><button class="btn pri" data-an="pick2">Choose APK</button></div></div><div class="bcard"><span class="ico" style="--g:#7c3aed">🧩</span><b>Twoyi</b><small>Open it, or connect its storage once</small><div class="btns"><button class="btn pri" data-an="twoyi">Open Twoyi</button><button class="btn" data-an="connect">Connect storage</button></div></div><div class="bcard"><span class="ico" style="--g:#2563eb">🤖</span><b>On the tablet</b><small>Install or open real apps</small><div class="btns"><button class="btn" data-an="pick">Install an APK</button><button class="btn pri" data-an="open">My apps</button></div></div></div><h2>Included apps</h2><div class="bgrid" data-anb>Loading...</div>';
                   if (page === 'discover') {""")
           rep("        const inp = el.querySelector('input'); inp.oninput", "        if (page === 'android' && OS.amber) OS.amber.fill(el);\n        const inp = el.querySelector('input'); inp.oninput")
           rep("        if (d.pg) page = d.pg;\n", "        if (d.pg) page = d.pg;\n        else if (d.an) { if (OS.amber) OS.amber.act(d, el); return; }\n")
@@ -744,6 +847,14 @@ jobs:
               for f in ("ic_launcher.png", "ic_launcher_round.png"):
                   small.save(res + "mipmap-" + name + "/" + f)
           print("Old AmberLight icon installed")
+          # The logo shown inside the app (boot screen, Start button, BrowStore) lives in one CSS setting
+          import base64, re
+          data = base64.b64encode(open("old_icon.png", "rb").read()).decode()
+          css = open("www/style.css", encoding="utf-8").read()
+          css, n = re.subn(r"--logo:url\(data:image/png;base64,[A-Za-z0-9+/=]+\)", "--logo:url(data:image/png;base64," + data + ")", css)
+          assert n == 1, "Could not find the BrowOS logo in style.css"
+          open("www/style.css", "w", encoding="utf-8").write(css)
+          print("In-app logo changed")
           EOF
           rm -rf android/app/src/main/res/mipmap-anydpi-v26
 
